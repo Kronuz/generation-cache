@@ -11,7 +11,7 @@
 template <typename Table, typename MakeKey>
 static void check(const char* name, MakeKey make) {
 	Table t;
-	auto put = [&](int n) { auto k = make(n), v = make(n); t.insert_or_assign(k, t.hash(k), v); };
+	auto put = [&](int n) { auto k = make(n), v = make(n); typename Table::removed dropped; t.insert_or_assign(k, t.hash(k), v, dropped); };
 	auto key = make;
 	assert(t.capacity() == 0 && t.size() == 0);  // nothing is allocated before the first insert
 	put(1);
@@ -24,7 +24,7 @@ static void check(const char* name, MakeKey make) {
 		assert(c <= std::max<std::size_t>(4, 4 * t.size()));  // and never more than doubled too early
 	}
 	for (int n = 1; n <= 5000; ++n) assert(t.find(key(n)) && *t.find(key(n)) == key(n));
-	typename Table::removed_all dropped;
+	typename Table::removed dropped;
 	t.clear(dropped);
 	assert(t.capacity() == 0 && t.size() == 0);  // clear returns to the empty state
 	put(7);
