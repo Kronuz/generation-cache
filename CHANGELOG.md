@@ -6,6 +6,32 @@ releases, so entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#generation-cache) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-21
+
+### Added
+
+- `erase(key)` removes one key and refuses the fills in flight of its stripe only: one of 64 by
+  six bits of the table's seeded hash (one stripe for a `Key` with only `operator<`). A fill read
+  before the erase of any key of its stripe is refused, present or not; fills of the other stripes
+  still land. `stripe(key)` and `stripes` expose the mapping. `docs/API.md`, "Generations and
+  stripes", states the rule.
+- `generation_cache_bench cache` times only the `Cache` rows, and `bench/ab.py` runs an
+  interleaved A/B (with an A/A) of the read path between two checkouts' headers.
+
+### Changed
+
+- The generation is a clock advanced by every `erase` and `clear()`, and each stripe keeps the
+  clock value of its last invalidation: `try_insert(key, value, g)` commits iff
+  `stamp[stripe(key)] <= g <= clock`. `generation()` and `get_with_generation` still return one
+  number good for any key, and with no `erase` the results are those of before. A `g` the cache
+  never returned (above the clock) is refused; before, any `g` other than the current one was.
+- Values the cache stops holding are destroyed after the lock is released: the entry an `erase`
+  removes, every entry a `clear()` removes, and the old value a `try_insert` overwrites (when
+  `Value`'s moves cannot throw).
+- A `Cache` holds 512 bytes of stamps (64 stripes of 8 bytes).
+- `test/test.cc` runs its asserts in release builds too (`#undef NDEBUG`); the build-test check
+  builds RelWithDebInfo, where they were compiled out.
+
 ## 2026-11-01
 
 ### Added

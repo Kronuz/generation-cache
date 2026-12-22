@@ -1,6 +1,7 @@
 # Architecture
 
-The internals of `generation_cache`: one mutex guarding a map and a counter.
+The internals of `generation_cache`: one reader-writer lock guarding a table, a clock and one
+stamp per stripe.
 For usage see `README.md`; for the repo map and invariants see `AGENTS.md`.
 
 ## Shape
@@ -12,7 +13,7 @@ A single header, nothing else:
 ```
 
 No compiled translation unit, no external dependency. `generation_cache.hh`
-includes only standard headers: `<atomic>`, `<chrono>`, `<cstdint>`,
+includes only standard headers: `<array>`, `<atomic>`, `<chrono>`, `<cstdint>`,
 `<functional>`, `<map>`, `<mutex>`, `<optional>`, `<random>`, `<shared_mutex>`
 (for `std::shared_lock`), `<thread>`, `<type_traits>`, `<vector>`, and
 `<utility>`.
@@ -71,13 +72,53 @@ rejected, and the next reader recomputes against the now-current state
 instead. The race becomes a detectable, cheap-to-check condition, without
 holding a lock across the whole compute.
 
+## Forgetting one key: erase and the stripes
+
+Some sources change one key at a time: a record is rewritten, a path is deleted. `clear()` would
+then refuse every fill in flight on every key for one key's change. `erase(key)` removes one key
+and refuses only the fills of keys that share its stripe.
+
+The generation is a clock that every invalidation advances, and each of the 64 stripes keeps the
+clock value of its last invalidation, its stamp:
+
+```text
+erase(key):  clock += 1; stamp[stripe(key)] = clock; remove key
+clear():     clock += 1; stamp[s] = clock for every s; remove all
+try_insert(key, value, g) commits iff  stamp[stripe(key)] <= g <= clock
+```
+
+A reader still snapshots one number, the clock, so `get_with_generation` reads the same single
+word as before and computes no stripe; `try_insert`, already exclusive, computes the key's hash
+once (before taking the lock) and checks one stamp. A fill read before an invalidation of its
+stripe has `g < stamp` and is refused; a fill read after it has `g >= stamp` and lands, whatever
+happened to other stripes. The check runs under the same exclusive lock as the invalidations, so
+it is race-free for the same reason the whole-cache case is.
+
+The erase moves its stripe even when the key is absent: a fill in flight for a key the cache
+does not hold yet is as stale as one for a key it holds. The stripe is six bits of the table's
+seeded hash (bits 1 to 6; the table index uses the top bits), so it varies between caches and a
+key set cannot be chosen to land in one stripe without knowing the seed. 64 stripes bound an
+erase's collateral refusals to 1/64 of the fills in flight, for 512 bytes of stamps per cache. A
+`Key` with only `operator<` has no hash and one stripe, where an erase refuses every fill in
+flight.
+
+## Dropping values after the lock
+
+A value the cache stops holding may be expensive to destroy: the last reference to a large
+record, or a destructor that takes the cache's own lock. So no value is destroyed under the
+lock: `erase` moves the removed entry into a local declared before the lock, `clear()` swaps the
+whole table into one, and an overwriting `try_insert` swaps the old value into its parameter
+(when `Value`'s moves cannot throw; otherwise it assigns over the old value under the lock). The
+locals and the parameter are destroyed after the lock is released, so the exclusive hold covers
+only pointer moves.
+
 ## One lock, shared for reads
 
-The table and the generation counter are guarded by one reader-writer lock
+The table, the clock and the stamps are guarded by one reader-writer lock
 (`detail::rw_lock`). Readers (`get`, `get_with_generation`, `generation`,
-`size`) take it shared; `try_insert` and `clear` take it exclusively, and
-`try_insert` checks the generation under that exclusive lock, so the check stays
-race-free against `clear()`, the property the whole design depends on. A
+`size`) take it shared; `try_insert`, `erase` and `clear` take it exclusively,
+and `try_insert` checks the stamps under that exclusive lock, so the check stays
+race-free against `erase` and `clear()`, the property the whole design depends on. A
 reader's table probe is short, so a single lock is enough; there is no
 finer-grained locking.
 
@@ -97,10 +138,15 @@ spends one atomic operation to enter and one to leave.
 ## Container choice
 
 No iteration order is exposed, so the container is free. A hashable `Key`
-(`std::hash` plus `==`) uses `detail::hash_entries`: insert/replace/find/clear
-only (no single-entry erase, hence no tombstones), linear probing, load <= 0.5,
+(`std::hash` plus `==`) uses `detail::hash_entries`: linear probing, load <= 0.5,
 the first insert allocating 4 slots and each growth doubling,
-the mixed 64-bit hash kept in each slot so most probes never touch the key. Any
+the mixed 64-bit hash kept in each slot so most probes never touch the key, and
+an erase that shifts the rest of its probe run back over the gap (an entry moves
+unless its home lies cyclically between the gap and its slot), so there are no
+tombstones and `find` is the same loop with or without erases. If shifting an
+entry throws (a copy, for a type whose move can throw), the entries from it to the
+end of the run are dropped, which leaves every remaining probe path whole, and
+the exception propagates. Any
 other `Key` uses `detail::ordered_entries`, a thin `std::map` adapter. The
 table mixes a seed into `std::hash` before probing: one value drawn per process
 on first use (`detail::process_seed`: `std::random_device`, the clock, the

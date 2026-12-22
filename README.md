@@ -7,19 +7,26 @@ Part of [Kronuz C++ Libraries](https://github.com/Kronuz/cpp-libraries), a colle
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)
 ![Header-only](https://img.shields.io/badge/header--only-yes-green.svg)
 
-Header-only thread-safe cache for C++17 that clears as a whole and drops values computed before the last clear().
+Header-only thread-safe cache for C++17 that drops values computed before the last clear() or erase() of their key.
 Many readers derive a `Value` from a `Key` against one source of truth that
-changes in discrete steps, so every cached value turns wrong at the same moment.
-`clear()` advances a generation counter, and `try_insert` refuses a value read
-at an older generation, so a slow reader cannot put stale data back. Reach for
-it when one write invalidates everything at once.
+changes in discrete steps. `clear()` invalidates every entry and `erase(key)`
+one, each advancing a generation, and `try_insert` refuses a value read before
+an invalidation that covers its key, so a slow reader cannot put stale data
+back. Reach for it when writes invalidate everything at once, or one key at a
+time.
 
 ## ✨ Highlights
 
 - **Whole-cache invalidation.** `clear()` drops every entry and advances the
   generation in one step.
 - **No stale inserts.** `try_insert(key, value, generation)` commits only when
-  the generation still matches, and returns whether it did.
+  nothing invalidated the key since `generation` was read, and returns whether
+  it did.
+- **Forget one key.** `erase(key)` removes the key and refuses the fills in
+  flight of its stripe only, one of 64 by the key's seeded hash, so fills of the
+  other stripes still land.
+- **Values freed outside the lock.** Erased, cleared and overwritten values are
+  destroyed after the lock is released, so a slow destructor stalls no reader.
 - **Parallel readers.** One reader-writer lock: a reader enters with one atomic
   add, and a waiting writer holds new readers back, so neither side starves.
 - **Strong exception guarantee.** If a `Key` copy, a `Value` move or copy, an
@@ -53,6 +60,13 @@ int main() {
 	cache.clear();  // ...but the source changed before the insert
 	std::printf("%d\n", cache.try_insert(8, stale, slow.generation));  // 0: dropped
 	std::printf("%zu\n", cache.size());  // 0
+
+	cache.try_insert(7, compute(7), cache.generation());  // 7@v2
+	auto slow9 = cache.get_with_generation(9);  // a miss
+	std::string stale9 = compute(9);
+	cache.erase(9);  // only key 9's source changed, while it was computed
+	std::printf("%d\n", cache.try_insert(9, stale9, slow9.generation));  // 0: dropped
+	std::printf("%s\n", cache.get(7)->c_str());  // 7@v2: other keys stay
 }
 ```
 
@@ -120,10 +134,10 @@ cmake --build build --target generation_cache_bench
 
 ## 📚 Documentation
 
-- [docs/API.md](docs/API.md): the class, the reader pattern, thread and
-  exception safety, and hashing.
-- [ARCHITECTURE.md](ARCHITECTURE.md): the race `clear()` closes, the lock, and
-  the container.
+- [docs/API.md](docs/API.md): the class, generations and stripes, the reader
+  pattern, thread and exception safety, and hashing.
+- [ARCHITECTURE.md](ARCHITECTURE.md): the race `clear()` and `erase` close, the
+  stripes, the lock, and the container.
 - [docs/perf/](docs/perf/README.md): the full benchmark tables.
 - [CHANGELOG.md](CHANGELOG.md): what changed.
 - [AGENTS.md](AGENTS.md): repository map, invariants, and traps.
@@ -138,10 +152,12 @@ cmake --build build
 ctest --test-dir build
 ```
 
-The tests cover hits and misses, `clear()`, stale inserts, a threaded
-`try_insert`/`clear` race (run under TSan and ASan in CI), the reader-writer
-lock, a differential check against a reference cache, and injected throws at
-every point of an insert sequence that crosses several rehashes. Add
+The tests cover hits and misses, `clear()`, `erase` and its stripe, stale
+inserts, values destroyed after the lock, threaded `try_insert`/`erase`/`clear`
+races (run under TSan and ASan in CI), the reader-writer lock, differential
+checks against a reference cache and a model of the stripes, and injected throws
+at every point of insert and erase sequences, including rehashes and the erase's
+shift. Add
 `-DGENERATION_CACHE_BUILD_BENCH=ON` to build `generation_cache_bench`.
 
 ## 🤝 Contributing

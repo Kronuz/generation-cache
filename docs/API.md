@@ -104,7 +104,8 @@ takes it exclusively too. A `Value` copy constructor, `std::hash` and
 `operator==` run under the lock and must not call back into the same cache.
 
 A value the cache stops holding is destroyed after the lock is released: the
-entry an `erase` removes, every entry a `clear()` removes, and the old value a
+entry an `erase` removes (for a `Key` or `Value` whose move can throw, a copy of
+it, the original being destroyed under the lock), every entry a `clear()` removes, and the old value a
 `try_insert` overwrites (when `Value`'s move construction and move assignment
 cannot throw; otherwise the old value is assigned over under the lock). So a
 `Value` whose destructor is slow, or takes the cache's own lock (a
