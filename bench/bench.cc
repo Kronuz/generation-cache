@@ -27,6 +27,7 @@ using Str = std::string;
 
 static volatile size_t sink;
 static bool check_only = false;  // `check`: verify results, time nothing
+static bool cache_only = false;  // `cache`: only the Cache rows (the A/B in bench/ab.py)
 
 template <class F>
 static double best_ns(F&& f, double ops, int reps = 7) {
@@ -162,16 +163,18 @@ static void small_row(const char* name) {
 	std::printf("  %-26s construct+destroy %6.1f ns   get hit %6.2f ns   get miss %6.2f ns\n", name, ctor, hit, miss);
 }
 
-// usage: generation_cache_bench [n ...] [small] [check]
+// usage: generation_cache_bench [n ...] [small] [check] [cache]
 // No arguments: string keys at n = 64, 4096 and 100000, then the small-cache rows.
 // Sizes alone run only those string rows; `small` adds the small-cache rows.
 // `check` only verifies that every comparator returns the same results as Cache, and times nothing.
+// `cache` runs only the Cache rows, which is what bench/ab.py compares between two headers.
 int main(int argc, char** argv) {
 	std::vector<size_t> sizes;
 	bool small = false, defaults = true;
 	for (int i = 1; i < argc; ++i) {
 		const std::string a = argv[i];
 		if (a == "check") check_only = true;
+		else if (a == "cache") cache_only = true;
 		else if (a == "small") small = true, defaults = false;
 		else sizes.push_back(std::stoul(a)), defaults = false;
 	}
@@ -179,11 +182,11 @@ int main(int argc, char** argv) {
 	for (size_t n : sizes) {
 		std::vector<std::string> keys(n);
 		for (size_t i = 0; i < n; ++i) keys[i] = "/api/v1/resource/" + std::to_string(i) + "?etag=abc";
-		row<MapCache<Str, Str>>("std::map + std::mutex", n, keys);
+		if (!cache_only) row<MapCache<Str, Str>>("std::map + std::mutex", n, keys);
 		row<GenCache<Str, Str>>("Cache", n, keys);
 #ifdef HAVE_ABSL
-		row<AbslCache<std::mutex, Str, Str>>("absl + std::mutex", n, keys);
-		row<AbslCache<std::shared_mutex, Str, Str>>("absl + std::shared_mutex", n, keys);
+		if (!cache_only) row<AbslCache<std::mutex, Str, Str>>("absl + std::mutex", n, keys);
+		if (!cache_only) row<AbslCache<std::shared_mutex, Str, Str>>("absl + std::shared_mutex", n, keys);
 #endif
 	}
 	if (!small) {
@@ -191,11 +194,11 @@ int main(int argc, char** argv) {
 		return 0;
 	}
 	if (!check_only) std::printf("small cache, int keys, 1 thread\n");
-	small_row<MapCache<int, int>>("std::map + std::mutex");
+	if (!cache_only) small_row<MapCache<int, int>>("std::map + std::mutex");
 	small_row<GenCache<int, int>>("Cache");
 #ifdef HAVE_ABSL
-	small_row<AbslCache<std::mutex, int, int>>("absl + std::mutex");
-	small_row<AbslCache<std::shared_mutex, int, int>>("absl + std::shared_mutex");
+	if (!cache_only) small_row<AbslCache<std::mutex, int, int>>("absl + std::mutex");
+	if (!cache_only) small_row<AbslCache<std::shared_mutex, int, int>>("absl + std::shared_mutex");
 #endif
 	if (check_only) std::puts("generation_cache_bench: every comparator returns the same results as Cache");
 	return 0;
