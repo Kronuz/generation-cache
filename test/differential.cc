@@ -1,7 +1,9 @@
 // Differential test: the cache against a frozen copy of the original
 // implementation (one std::map under one std::mutex), driven by the same random
-// operation sequence. Also checks the container choice: a hashable Key gets a
-// hash table, a Key with only operator< still compiles and uses std::map.
+// operation sequence, and against a reference model of erase and the stripe
+// generations (a log of invalidations, scanned on every insert). Also checks the
+// container choice: a hashable Key gets a hash table, a Key with only operator<
+// still compiles and uses std::map.
 #undef NDEBUG
 #include "../generation_cache.hh"
 
@@ -97,6 +99,85 @@ static void run(MakeKey make_key, unsigned seed) {
 	assert(a.size() == b.size() && a.generation() == b.generation());
 }
 
+// The erase reference: a std::map and a log of every invalidation, the clock value it took and the
+// stripe it hit (all of them for a clear). An insert read at g commits iff g is a clock value this
+// cache returned and no invalidation after g hit the key's stripe. It knows the cache only through
+// stripe(), the mapping the API exposes.
+template <typename Key, typename Value>
+class EraseModel {
+public:
+	using Generation = std::uint64_t;
+	static constexpr std::size_t all = ~std::size_t(0);
+	Generation generation() const { return clock_; }
+	std::optional<Value> get(const Key& key) const {
+		auto it = entries_.find(key);
+		if (it == entries_.end()) return std::nullopt;
+		return it->second;
+	}
+	bool try_insert(const Key& key, Value value, Generation at, std::size_t stripe) {
+		if (at > clock_) return false;
+		for (auto it = log_.rbegin(); it != log_.rend() && it->first > at; ++it) {  // newest first
+			if (it->second == all || it->second == stripe) return false;
+		}
+		entries_[key] = std::move(value);
+		return true;
+	}
+	bool erase(const Key& key, std::size_t stripe) {
+		log_.emplace_back(++clock_, stripe);
+		return entries_.erase(key) == 1;
+	}
+	void clear() { log_.emplace_back(++clock_, all); entries_.clear(); }
+	std::size_t size() const { return entries_.size(); }
+private:
+	std::map<Key, Value> entries_;
+	std::vector<std::pair<Generation, std::size_t>> log_;
+	Generation clock_ = 0;
+};
+
+// Keys whose std::hash takes only 3 values, so erases cut long, interleaved probe runs.
+struct FewHashes {
+	int v;
+	bool operator==(const FewHashes& o) const { return v == o.v; }
+	bool operator<(const FewHashes& o) const { return v < o.v; }
+};
+template <> struct std::hash<FewHashes> { size_t operator()(const FewHashes& k) const { return std::size_t(k.v % 3); } };
+
+template <typename Key, typename MakeKey>
+static void run_erase(MakeKey make_key, unsigned seed, unsigned key_space) {
+	generation_cache::Cache<Key, std::string> a;
+	EraseModel<Key, std::string> b;
+	std::uint64_t r = seed;
+	auto next = [&] { r = r * 6364136223846793005ULL + 1442695040888963407ULL; return r >> 33; };
+	std::vector<std::uint64_t> tokens{0};  // generations read earlier: fills in flight
+	for (int i = 0; i < 100000; ++i) {
+		Key k = make_key(next() % key_space);
+		const std::size_t s = a.stripe(k);
+		assert(s < a.stripes);
+		switch (next() % 10) {
+			case 0: case 1: case 2: {
+				std::string v = "v" + std::to_string(next() % 1000);
+				const std::uint64_t g = next() % 3 == 0 ? a.generation() : tokens[next() % tokens.size()];
+				assert(a.try_insert(k, v, g) == b.try_insert(k, v, g, s));
+				break;
+			}
+			case 3: case 4: assert(a.get(k) == b.get(k)); break;
+			case 5: {
+				auto l = a.get_with_generation(k);
+				assert(l.value == b.get(k) && l.generation == b.generation());
+				tokens.push_back(l.generation);
+				if (tokens.size() > 32) tokens.erase(tokens.begin());
+				break;
+			}
+			case 6: case 7: assert(a.erase(k) == b.erase(k, s)); break;
+			case 8: assert(a.size() == b.size()); break;
+			case 9:
+				if (next() % 64 == 0) { a.clear(); b.clear(); }
+				break;
+		}
+	}
+	assert(a.size() == b.size() && a.generation() == b.generation());
+}
+
 // A Key whose copy can be made to throw; every key hashes alike so a failed
 // insert's slot is exactly where a later probe for another key lands (CR1).
 struct ThrowKey {
@@ -131,6 +212,17 @@ int main() {
 		run<std::string>([](std::uint64_t n) { return n ? "key-" + std::to_string(n) : std::string(); }, seed);
 		run<int>([](std::uint64_t n) { return int(n); }, seed);
 		run<OrderedKey>([](std::uint64_t n) { return OrderedKey{int(n)}; }, seed);
+	}
+
+	// erase and the stripe generations against the reference model: small key spaces, so erases
+	// cut probe runs and refuse fills in flight; FewHashes makes three long interleaved runs.
+	for (unsigned seed = 1; seed <= 5; ++seed) {
+		for (unsigned space : {8u, 64u, 512u}) {
+			run_erase<std::string>([](std::uint64_t n) { return "key-" + std::to_string(n); }, seed, space);
+			run_erase<int>([](std::uint64_t n) { return int(n); }, seed, space);
+			run_erase<FewHashes>([](std::uint64_t n) { return FewHashes{int(n)}; }, seed, space);
+			run_erase<OrderedKey>([](std::uint64_t n) { return OrderedKey{int(n)}; }, seed, space);
+		}
 	}
 
 	// Growth: many keys, with clear() in the middle (table restarts small).

@@ -9,22 +9,25 @@
 #include "generation_cache.hh"
 
 template <typename Table, typename MakeKey>
-static void check(const char* name, MakeKey key) {
+static void check(const char* name, MakeKey make) {
 	Table t;
+	auto put = [&](int n) { auto k = make(n), v = make(n); t.insert_or_assign(k, t.hash(k), v); };
+	auto key = make;
 	assert(t.capacity() == 0 && t.size() == 0);  // nothing is allocated before the first insert
-	t.insert_or_assign(key(1), key(1));
+	put(1);
 	assert(t.capacity() <= 4);  // the first insert allocates 4 slots at most
 	for (int n = 2; n <= 5000; ++n) {
-		t.insert_or_assign(key(n), key(n));
+		put(n);
 		const std::size_t c = t.capacity();
 		assert((c & (c - 1)) == 0);          // a power of two
 		assert(t.size() * 2 <= c);           // load at most 0.5
 		assert(c <= std::max<std::size_t>(4, 4 * t.size()));  // and never more than doubled too early
 	}
 	for (int n = 1; n <= 5000; ++n) assert(t.find(key(n)) && *t.find(key(n)) == key(n));
-	t.clear();
+	typename Table::removed_all dropped;
+	t.clear(dropped);
 	assert(t.capacity() == 0 && t.size() == 0);  // clear returns to the empty state
-	t.insert_or_assign(key(7), key(7));
+	put(7);
 	assert(t.capacity() <= 4);
 	std::printf("first insert OK: %s\n", name);
 }

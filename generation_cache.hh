@@ -22,16 +22,14 @@
 
 #pragma once
 
-// A thread-safe cache whose entries are invalidated as a WHOLE GROUP by a
-// generation bump, not individually by LRU/TTL (see lru-cache for that
-// shape instead). Built for the case where many readers derive a Value
-// from some Key against a shared, mutable source of truth, that source
-// changes as a discrete sequence of events (not continuously), and EVERY
-// cached Value is valid between two consecutive events and invalid after
-// the next one -- a per-request HTTP response cache keyed by "what the
-// client already has", invalidated whenever the server accepts a new
-// write, is the motivating case.
+// A thread-safe cache whose entries are invalidated by events, not individually by LRU/TTL (see
+// lru-cache for that shape instead): clear() drops every entry and erase(key) one, and each
+// refuses the fills read before it (all of them, or those of the key's stripe). Built for the case
+// where many readers derive a Value from some Key against a shared, mutable source of truth that
+// changes as a discrete sequence of events -- a per-request HTTP response cache keyed by "what the
+// client already has", invalidated whenever the server accepts a new write, is the motivating case.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -121,16 +119,34 @@ namespace detail {
 		decltype(static_cast<bool>(std::declval<const Key&>() == std::declval<const Key&>()))
 	>> : std::bool_constant<std::is_default_constructible_v<std::hash<Key>>> {};
 
-	// Insert/replace/find/clear-only open-addressing table (linear probing,
-	// power-of-two capacity, load <= 0.5). The cache never erases single
-	// entries, so there are no tombstones. One slot holds the mixed hash (0 =
-	// empty), so a probe compares the 64-bit hash before touching the key.
+	// Builds `to` (empty) from `from`: by move when neither Key nor Value can throw on a move, by
+	// copy otherwise (a throwing copy leaves `from` intact), by move for a move-only type.
+	template <typename Key, typename Value>
+	void relocate(std::optional<std::pair<Key, Value>>& to, std::pair<Key, Value>& from) {
+		if constexpr (std::is_nothrow_move_constructible_v<Key> && std::is_nothrow_move_constructible_v<Value>) {
+			to.emplace(std::move(from.first), std::move(from.second));
+		} else if constexpr (std::is_copy_constructible_v<Key> && std::is_copy_constructible_v<Value>) {
+			to.emplace(from.first, from.second);
+		} else {
+			to.emplace(std::move(from.first), std::move(from.second));
+		}
+	}
+
+	// Open-addressing table (linear probing, power-of-two capacity, load <= 0.5). One slot holds
+	// the mixed hash (0 = empty), so a probe compares the 64-bit hash before touching the key.
+	// erase shifts the rest of its probe run back, so there are no tombstones. The operations that
+	// drop entries hand them to the caller, which destroys them after releasing its lock.
 	template <typename Key, typename Value>
 	class hash_entries {
 		struct Slot {
 			std::uint64_t h = 0;
 			std::optional<std::pair<Key, Value>> kv;
 		};
+	public:
+		using removed_entry = std::optional<std::pair<Key, Value>>;
+		using removed_all = std::vector<Slot>;
+		static constexpr std::size_t stripes = 64;
+	private:
 		std::vector<Slot> slots_;
 		std::size_t size_ = 0;
 		unsigned shift_ = 64;
@@ -166,20 +182,20 @@ namespace detail {
 				if (!s.h) continue;
 				std::size_t i = static_cast<std::size_t>(s.h >> shift);
 				while (next[i].h) i = (i + 1) & mask;
-				if constexpr (std::is_nothrow_move_constructible_v<Key> && std::is_nothrow_move_constructible_v<Value>) {
-					next[i].kv.emplace(std::move(s.kv->first), std::move(s.kv->second));
-				} else if constexpr (std::is_copy_constructible_v<Key> && std::is_copy_constructible_v<Value>) {
-					next[i].kv.emplace(s.kv->first, s.kv->second);
-				} else {
-					next[i].kv.emplace(std::move(s.kv->first), std::move(s.kv->second));
-				}
+				relocate(next[i].kv, *s.kv);
 				next[i].h = s.h;
 			}
 			slots_.swap(next);
 			bits_ = bits;
 			shift_ = shift;
 		}
+		void drop(Slot& s) noexcept { s.kv.reset(); s.h = 0; --size_; }
 	public:
+		// The key's mixed hash; it reads only the seed, fixed at construction, so it needs no lock.
+		std::uint64_t hash(const Key& key) const { return mix(key); }
+		// Six bits the table index (the top bits) does not use, above the always-set bit 0.
+		static std::size_t stripe(std::uint64_t h) noexcept { return static_cast<std::size_t>(h >> 1) & (stripes - 1); }
+
 		const Value* find(const Key& key) const {
 			if (!size_) return nullptr;
 			const std::uint64_t h = mix(key);
@@ -190,9 +206,10 @@ namespace detail {
 				if (s.h == h && s.kv->first == key) return &s.kv->second;
 			}
 		}
-		void insert_or_assign(const Key& key, Value&& value) {
+		// Inserts at the key's hash `h`, or overwrites a held key's value. An overwrite swaps the old
+		// value into `value` when Value's moves cannot throw, so the caller destroys it after its lock.
+		void insert_or_assign(const Key& key, std::uint64_t h, Value& value) {
 			if ((size_ + 1) * 2 > slots_.size()) grow();
-			const std::uint64_t h = mix(key);
 			const std::size_t mask = slots_.size() - 1;
 			for (std::size_t i = home(h);; i = (i + 1) & mask) {
 				Slot& s = slots_[i];
@@ -208,30 +225,93 @@ namespace detail {
 				if (s.h == h && s.kv->first == key) {
 					// Overwrite: strong only if Value's move assignment cannot
 					// throw (a throwing one can leave the old value half-assigned).
-					s.kv->second = std::move(value);
+					if constexpr (std::is_nothrow_move_constructible_v<Value> && std::is_nothrow_move_assignable_v<Value>) {
+						using std::swap;
+						swap(s.kv->second, value);
+					} else {
+						s.kv->second = std::move(value);
+					}
 					return;
 				}
 			}
 		}
-		void clear() { slots_.clear(); size_ = 0; shift_ = 64; bits_ = 0; }
+
+		// Moves the key's entry into `out` and shifts the rest of its probe run back over the gap:
+		// an entry moves into the gap unless its home lies cyclically in (gap, its slot]. Strong if
+		// taking the entry out throws (nothing changed). If shifting an entry throws, the entries
+		// from it to the run's end are dropped, which keeps every remaining probe path whole, and
+		// the exception propagates.
+		bool erase(const Key& key, std::uint64_t h, removed_entry& out) {
+			if (!size_) return false;
+			const std::size_t mask = slots_.size() - 1;
+			std::size_t gap = home(h);
+			for (;; gap = (gap + 1) & mask) {
+				const Slot& s = slots_[gap];
+				if (!s.h) return false;
+				if (s.h == h && s.kv->first == key) break;
+			}
+			relocate(out, *slots_[gap].kv);
+			drop(slots_[gap]);
+			for (std::size_t j = (gap + 1) & mask; slots_[j].h; j = (j + 1) & mask) {
+				if (((j - home(slots_[j].h)) & mask) < ((j - gap) & mask)) continue;  // home in (gap, j]
+				try {
+					relocate(slots_[gap].kv, *slots_[j].kv);
+				} catch (...) {
+					for (std::size_t k = j; slots_[k].h; k = (k + 1) & mask) drop(slots_[k]);
+					throw;
+				}
+				slots_[gap].h = slots_[j].h;
+				slots_[j].kv.reset();
+				slots_[j].h = 0;
+				gap = j;
+			}
+			return true;
+		}
+
+		// Hands every entry to `out` and returns to the empty state, allocating nothing.
+		void clear(removed_all& out) noexcept {
+			out.swap(slots_);
+			size_ = 0;
+			shift_ = 64;
+			bits_ = 0;
+		}
 		std::size_t size() const { return size_; }
 		std::size_t capacity() const { return slots_.size(); }
 	};
 
-	// std::map adapter exposing the same four operations.
+	// std::map adapter exposing the same operations, with one stripe (it has no hash).
 	template <typename Key, typename Value>
 	class ordered_entries {
 		std::map<Key, Value> m_;
 	public:
+		using removed_entry = typename std::map<Key, Value>::node_type;
+		using removed_all = std::map<Key, Value>;
+		static constexpr std::size_t stripes = 1;
+		std::uint64_t hash(const Key&) const noexcept { return 0; }
+		static std::size_t stripe(std::uint64_t) noexcept { return 0; }
+
 		const Value* find(const Key& key) const {
 			auto it = m_.find(key);
 			return it == m_.end() ? nullptr : &it->second;
 		}
-		// insert_or_assign constructs a new node from the value, so a throw
-		// leaves the map unchanged; m_[key] = ... would first insert a
-		// default-constructed Value and keep it if the assignment threw.
-		void insert_or_assign(const Key& key, Value&& value) { m_.insert_or_assign(key, std::move(value)); }
-		void clear() { m_.clear(); }
+		// try_emplace builds a node from the value only for a new key, so a throw leaves the map
+		// unchanged; m_[key] = ... would first insert a default-constructed Value and keep it if
+		// the assignment threw. An overwrite swaps the old value out as hash_entries does.
+		void insert_or_assign(const Key& key, std::uint64_t, Value& value) {
+			auto [it, inserted] = m_.try_emplace(key, std::move(value));
+			if (inserted) return;
+			if constexpr (std::is_nothrow_move_constructible_v<Value> && std::is_nothrow_move_assignable_v<Value>) {
+				using std::swap;
+				swap(it->second, value);
+			} else {
+				it->second = std::move(value);
+			}
+		}
+		bool erase(const Key& key, std::uint64_t, removed_entry& out) {
+			out = m_.extract(key);
+			return !out.empty();
+		}
+		void clear(removed_all& out) noexcept { out.swap(m_); }
 		std::size_t size() const { return m_.size(); }
 	};
 
@@ -245,28 +325,33 @@ namespace detail {
 
 template <typename Key, typename Value>
 class Cache {
+	using entries_type = typename detail::entries_for<Key, Value>::type;
 public:
 	using Generation = std::uint64_t;
 
 	// A lookup result: the value (if present) and the generation it was
 	// read at. A caller that recomputes on a miss carries `generation`
-	// forward to try_insert() so the insert can detect a clear() that
-	// happened while it was computing.
+	// forward to try_insert() so the insert can detect a clear() or an
+	// erase() of its stripe that happened while it was computing.
 	struct Lookup {
 		std::optional<Value> value;
 		Generation generation = 0;
 	};
 
+	// An erase() refuses the fills in flight of its key's stripe only: 64 stripes for a hashable
+	// Key, 1 for a Key with only operator<.
+	static constexpr std::size_t stripes = entries_type::stripes;
+
 	Cache() = default;
 	Cache(const Cache&) = delete;
 	Cache& operator=(const Cache&) = delete;
 
-	// The current generation, for a caller that wants to snapshot it
-	// separately from a lookup (e.g. before deciding a key isn't even
-	// worth looking up).
+	// The cache's clock, which every erase() and clear() advances: a snapshot
+	// taken separately from a lookup (e.g. before deciding a key isn't even
+	// worth looking up), good for a try_insert() of any key.
 	[[nodiscard]] Generation generation() const {
 		std::shared_lock<detail::rw_lock> lock(mutex_);
-		return generation_;
+		return clock_;
 	}
 
 	// A plain lookup, no generation returned -- use this when the caller
@@ -284,32 +369,49 @@ public:
 	[[nodiscard]] Lookup get_with_generation(const Key& key) const {
 		std::shared_lock<detail::rw_lock> lock(mutex_);
 		Lookup result;
-		result.generation = generation_;
+		result.generation = clock_;
 		if (const Value* v = entries_.find(key)) result.value = *v;
 		return result;
 	}
 
-	// Commits (key, value) only if `at_generation` still matches the
-	// CURRENT generation -- i.e. no clear() happened between whatever
-	// get_with_generation() call produced `at_generation` and this call.
-	// Returns true if committed, false if silently discarded as stale.
-	// Safe to call with a stale generation: never throws, never corrupts
-	// an already-current entry with an outdated one.
+	// Commits (key, value) only if, since `at_generation` was read from this
+	// cache, nothing invalidated the key's stripe: no clear() and no erase()
+	// of a key in the same stripe. Returns true if committed, false if
+	// silently discarded as stale. Safe to call with a stale generation:
+	// never throws, never corrupts an already-current entry with an outdated
+	// one. A value it overwrites, and a refused `value`, are destroyed after
+	// the lock is released (the old value swaps into the parameter).
 	bool try_insert(const Key& key, Value value, Generation at_generation) {
+		const std::uint64_t h = entries_.hash(key);
 		std::unique_lock<detail::rw_lock> lock(mutex_);
-		if (generation_ != at_generation) return false;
-		entries_.insert_or_assign(key, std::move(value));
+		if (at_generation > clock_ || stamps_[entries_type::stripe(h)] > at_generation) return false;
+		entries_.insert_or_assign(key, h, value);
 		return true;
 	}
 
-	// Invalidates every entry at once and advances the generation, so any
-	// try_insert() still carrying the OLD generation (its compute started
+	// Removes `key` and invalidates its stripe: every try_insert() of a key in
+	// that stripe carrying a generation read before this call is refused,
+	// whether or not `key` was held, while the other stripes' fills still
+	// land. Returns whether an entry was removed; it is destroyed after the
+	// lock is released.
+	bool erase(const Key& key) {
+		const std::uint64_t h = entries_.hash(key);
+		typename entries_type::removed_entry removed;  // outlives the lock
+		std::unique_lock<detail::rw_lock> lock(mutex_);
+		stamps_[entries_type::stripe(h)] = ++clock_;
+		return entries_.erase(key, h, removed);
+	}
+
+	// Invalidates every entry at once and advances every stripe, so any
+	// try_insert() still carrying an OLDER generation (its compute started
 	// before this clear(), finished after) silently no-ops instead of
 	// resurrecting a value that's no longer valid against whatever changed.
+	// The entries are destroyed after the lock is released.
 	void clear() {
+		typename entries_type::removed_all removed;  // outlives the lock
 		std::unique_lock<detail::rw_lock> lock(mutex_);
-		entries_.clear();
-		++generation_;
+		entries_.clear(removed);
+		stamps_.fill(++clock_);
 	}
 
 	[[nodiscard]] std::size_t size() const {
@@ -317,12 +419,18 @@ public:
 		return entries_.size();
 	}
 
+	// The stripe of `key`, in [0, stripes): keys of one stripe share their
+	// invalidation. Fixed for the life of the cache, different between
+	// caches; it takes no lock.
+	[[nodiscard]] std::size_t stripe(const Key& key) const { return entries_type::stripe(entries_.hash(key)); }
+
 private:
-	// Readers share the lock; try_insert and clear are exclusive, and a waiting writer holds
+	// Readers share the lock; try_insert, erase and clear are exclusive, and a waiting writer holds
 	// new readers back; see the README.
 	mutable detail::rw_lock mutex_;
-	typename detail::entries_for<Key, Value>::type entries_;
-	Generation generation_ = 0;
+	entries_type entries_;
+	Generation clock_ = 0;                       // advanced by every erase() and clear()
+	std::array<Generation, stripes> stamps_{};  // the clock at each stripe's last invalidation
 };
 
 } // namespace generation_cache

@@ -182,6 +182,63 @@ static int run(const char* name, Inject mode, long maxN, bool replace) {
 	return injected;
 }
 
+// erase under a throw at the Nth element copy or move. The entries an erase shifts back are moved
+// when Key and Value cannot throw on a move and copied otherwise. After a throw the cache holds a
+// subset of the model with the model's values (the erased key, and entries after it in its probe
+// run, may be gone: a dropped entry is a miss), the erase's stripe already refuses the fills read
+// before it, and nothing leaks. `may_throw` false: erase must never throw and never drop.
+template <typename K, typename V>
+static int run_erase(const char* name, long maxN, bool may_throw) {
+	int injected = 0;
+	for (long N = 0; N <= maxN; ++N) {
+		{
+			generation_cache::Cache<K, V> c;
+			std::map<int, int> model;
+			for (int i = 1; i <= 40; ++i) {
+				c.try_insert(make<K>(i), make<V>(i * 10), c.generation());
+				model[i] = i * 10;
+			}
+			for (int step = 0; step < 40; ++step) {
+				const int key = (step * 17 + 5) % 40 + 1;  // a permutation of 1..40
+				const K k = make<K>(key);
+				const auto before = c.generation();
+				bool threw = false, removed = false;
+				try {
+					g_op = N;
+					removed = c.erase(k);
+				} catch (int) { threw = true; }
+				disarm();
+				if (threw) {
+					++injected;
+					EXPECT(may_throw, "%s N=%ld: erase of %d threw with nothrow moves", name, N, key);
+					EXPECT(!c.try_insert(k, make<V>(1), before), "%s N=%ld: a throwing erase of %d left its stripe open", name, N, key);
+					std::size_t present = 0;
+					for (auto it = model.begin(); it != model.end();) {
+						auto got = c.get(make<K>(it->first));
+						if (got) {
+							++present;
+							EXPECT(back(*got) == it->second, "%s N=%ld: key %d wrong after a throwing erase", name, N, it->first);
+							++it;
+						} else {
+							EXPECT(may_throw, "%s N=%ld: key %d dropped with nothrow moves", name, N, it->first);
+							it = model.erase(it);
+						}
+					}
+					EXPECT(c.size() == present, "%s N=%ld: size %zu, %zu found", name, N, c.size(), present);
+					removed = c.erase(k);  // the retry, disarmed, must finish it
+					EXPECT(!c.get(k).has_value(), "%s N=%ld: retried erase of %d left it", name, N, key);
+				}
+				EXPECT(removed == (model.erase(key) == 1), "%s N=%ld: erase of %d reported %d", name, N, key, int(removed));
+				check<K>(c, model, name, N, "after erase");
+			}
+		}
+		EXPECT(g_live == 0, "%s N=%ld: %ld live objects after destruction (leak or double destroy)", name, N, g_live);
+		g_live = 0;
+	}
+	std::printf("%s: %d injected failures\n", name, injected);
+	return injected;
+}
+
 // Moves always throw but copies work: the rehash must pick the copy path, so
 // every insert and overwrite succeeds with no injection at all.
 static void moves_always_throw() {
@@ -265,6 +322,13 @@ int main() {
 #else
 	std::puts("bad_alloc runs skipped (sanitizer build; see the comment at the top)");
 #endif
+
+	// erase, which shifts the rest of its probe run back.
+	injected += run_erase<ThrowKey, int>("erase, Key copy/move throws", 150, true);
+	injected += run_erase<int, ThrowVal>("erase, Value copy/move throws", 150, true);
+	injected += run_erase<ThrowKey, ThrowVal>("erase, Key and Value throw", 300, true);
+	run_erase<SafeKey, SafeVal>("erase, nothrow move, throwing copy", 150, false);
+	run_erase<OrderedKey, ThrowVal>("ordered erase, Value copy/move throws", 10, false);
 
 	moves_always_throw();
 	nothrow_move_never_copies_on_rehash();
