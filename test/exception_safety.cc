@@ -95,6 +95,14 @@ namespace std {
 }
 struct KTag {};
 struct VTag {};
+struct CTag {};  // keys of one std::hash value: the whole table is one probe run
+namespace std {
+	template <bool N> struct hash<Obj<CTag, N>> {
+		size_t operator()(const Obj<CTag, N>&) const { return 7; }
+	};
+}
+using RunKey = Obj<CTag, false>;     // one probe run, copy and move can throw
+using SafeRunKey = Obj<CTag, true>;  // one probe run, move cannot throw
 using ThrowKey = Obj<KTag, false>;  // copy and move can throw
 using ThrowVal = Obj<VTag, false>;
 using SafeKey = Obj<KTag, true>;    // copy can throw, move cannot
@@ -327,7 +335,10 @@ int main() {
 	injected += run_erase<ThrowKey, int>("erase, Key copy/move throws", 150, true);
 	injected += run_erase<int, ThrowVal>("erase, Value copy/move throws", 150, true);
 	injected += run_erase<ThrowKey, ThrowVal>("erase, Key and Value throw", 300, true);
+	// One probe run: every erase shifts the entries after it, whatever the table's seed.
+	injected += run_erase<RunKey, int>("erase, one probe run, Key copy/move throws", 400, true);
 	run_erase<SafeKey, SafeVal>("erase, nothrow move, throwing copy", 150, false);
+	run_erase<SafeRunKey, SafeVal>("erase, one probe run, nothrow move, throwing copy", 150, false);
 	run_erase<OrderedKey, ThrowVal>("ordered erase, Value copy/move throws", 10, false);
 
 	moves_always_throw();
