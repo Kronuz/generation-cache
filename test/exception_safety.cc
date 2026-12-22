@@ -1,7 +1,8 @@
-// Strong exception guarantee of try_insert, including the table rehash.
+// Strong exception guarantee of try_insert of a new key, including the table
+// rehash, and what a throwing erase or overwrite leaves: an empty cache.
 //
 // Oracle: a std::map<int, int> model, kept outside the cache. After every
-// injected failure the cache must equal the model from before the call: the
+// injected failure of an insert the cache must equal the model from before the call: the
 // same size(), every model key found with its model value, every other key
 // absent. After the failure the same call is retried with injection off and
 // must succeed, so the cache is also still usable. Live-object counters
@@ -145,9 +146,8 @@ static void check(const C& c, const std::map<int, int>& model, const char* name,
 
 enum class Inject { ops, allocs };
 
-// Insert 1..40 (and, with `replace`, overwrite key i-1 first at every step, so
-// the rehash that an insert at size 8, 16 or 32 triggers also runs for an
-// overwrite). Each call first runs with injection armed at N; if it throws,
+// Insert 1..40 (and, with `replace`, overwrite key i-1 first at every step, at
+// every size the inserts rehash at; an overwrite never rehashes). Each call first runs with injection armed at N; if it throws,
 // the cache is checked against the model and the call is retried disarmed.
 template <typename K, typename V>
 static int run(const char* name, Inject mode, long maxN, bool replace) {
@@ -190,11 +190,10 @@ static int run(const char* name, Inject mode, long maxN, bool replace) {
 	return injected;
 }
 
-// erase under a throw at the Nth element copy or move. The entries an erase shifts back are moved
-// when Key and Value cannot throw on a move and copied otherwise. After a throw the cache holds a
-// subset of the model with the model's values (the erased key, and entries after it in its probe
-// run, may be gone: a dropped entry is a miss), the erase's stripe already refuses the fills read
-// before it, and nothing leaks. `may_throw` false: erase must never throw and never drop.
+// erase under a throw at the Nth element copy or move. An erase moves the entries it shifts back,
+// never copies them. After a throw the cache is empty (the whole table went to the erase's
+// removed entries), the erase's stripe already refuses the fills read before it, and nothing
+// leaks. `may_throw` false: erase must never throw and never drop.
 template <typename K, typename V>
 static int run_erase(const char* name, long maxN, bool may_throw) {
 	int injected = 0;
@@ -233,11 +232,55 @@ static int run_erase(const char* name, long maxN, bool may_throw) {
 						}
 					}
 					EXPECT(c.size() == present, "%s N=%ld: size %zu, %zu found", name, N, c.size(), present);
+					EXPECT(c.size() == 0, "%s N=%ld: a throwing erase of %d left %zu entries", name, N, key, c.size());
 					removed = c.erase(k);  // the retry, disarmed, must finish it
 					EXPECT(!c.get(k).has_value(), "%s N=%ld: retried erase of %d left it", name, N, key);
 				}
 				EXPECT(removed == (model.erase(key) == 1), "%s N=%ld: erase of %d reported %d", name, N, key, int(removed));
 				check<K>(c, model, name, N, "after erase");
+			}
+		}
+		EXPECT(g_live == 0, "%s N=%ld: %ld live objects after destruction (leak or double destroy)", name, N, g_live);
+		g_live = 0;
+	}
+	std::printf("%s: %d injected failures\n", name, injected);
+	return injected;
+}
+
+// Overwrites of every key under a throw at the Nth Value move: a throw leaves the cache empty (no
+// entry keeps a half-moved value), nothing leaks, and the retry, disarmed, inserts the key again.
+// Once emptied, the later keys are new inserts, whose throws leave the cache unchanged.
+template <typename K, typename V>
+static int run_overwrite(const char* name, long maxN) {
+	int injected = 0;
+	for (long N = 0; N <= maxN; ++N) {
+		{
+			generation_cache::Cache<K, V> c;
+			std::map<int, int> model;
+			for (int i = 1; i <= 40; ++i) {
+				c.try_insert(make<K>(i), make<V>(i * 10), c.generation());
+				model[i] = i * 10;
+			}
+			for (int i = 1; i <= 40; ++i) {
+				const K k = make<K>(i);
+				bool threw = false;
+				try {
+					g_op = N;
+					c.try_insert(k, make<V>(1000 + i), c.generation());  // the parameter is built in place
+				} catch (int) { threw = true; }
+				disarm();
+				if (threw && model.count(i)) {
+					++injected;
+					EXPECT(c.size() == 0, "%s N=%ld: a throwing overwrite of %d left %zu entries", name, N, i, c.size());
+					model.clear();
+				} else if (threw) {
+					check<K>(c, model, name, N, "after a failed insert");  // a new key's insert is strong
+				}
+				if (threw) {
+					EXPECT(c.try_insert(k, make<V>(1000 + i), c.generation()), "%s N=%ld: retry of %d refused", name, N, i);
+				}
+				model[i] = 1000 + i;
+				check<K>(c, model, name, N, "after overwrite");
 			}
 		}
 		EXPECT(g_live == 0, "%s N=%ld: %ld live objects after destruction (leak or double destroy)", name, N, g_live);
@@ -340,6 +383,10 @@ int main() {
 	run_erase<SafeKey, SafeVal>("erase, nothrow move, throwing copy", 150, false);
 	run_erase<SafeRunKey, SafeVal>("erase, one probe run, nothrow move, throwing copy", 150, false);
 	run_erase<OrderedKey, ThrowVal>("ordered erase, Value copy/move throws", 10, false);
+
+	// An overwrite moves the old value out and the new one in.
+	injected += run_overwrite<int, ThrowVal>("overwrite, Value copy/move throws", 4);
+	injected += run_overwrite<OrderedKey, ThrowVal>("ordered overwrite, Value copy/move throws", 4);
 
 	moves_always_throw();
 	nothrow_move_never_copies_on_rehash();

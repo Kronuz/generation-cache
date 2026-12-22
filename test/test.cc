@@ -10,9 +10,13 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 static int g_failures = 0;
@@ -174,22 +178,24 @@ static void ordered_key_one_stripe() {
 	std::puts("ordered Key: one stripe OK");
 }
 
-// A value the cache stops holding is destroyed after the lock is released. Probe's destructor
-// asks another thread to take the cache's lock and waits for it: under the cache's exclusive
-// lock that thread blocks, the wait times out, and the destruction counts as under the lock.
-struct Probe;
-using ProbeCache = generation_cache::Cache<int, Probe>;
-static ProbeCache* g_probe_cache = nullptr;  // set while destructions are checked
+// A value the cache stops holding is destroyed after the lock is released. A probe value's
+// destructor asks another thread to take the cache's lock and waits for it: under the cache's
+// exclusive lock that thread blocks, the wait times out, and the destruction counts as under the
+// lock. The same values re-enter the cache on their own thread, which deadlocks under the lock.
+static std::function<void()> g_touch;   // a shared-lock call on the cache under test, while checked
+static std::function<void()> g_reenter;  // a call into the cache on the destroying thread, while checked
+static bool g_reentering = false;
 static int g_under_lock = 0;
 static int g_probed = 0;
 static std::vector<std::thread> g_stuck;  // probe threads that met the lock; joined at the end
+static long g_probe_throw = -1;           // CopyProbe's copy or move throws when this counts down to 0
 // Records whether the cache's lock is held while a live value is dropped.
 static void probe_lock() {
 	++g_probed;
 	auto state = std::make_shared<std::pair<std::mutex, std::condition_variable>>();
 	auto done = std::make_shared<bool>(false);
-	std::thread t([state, done, cache = g_probe_cache] {
-		(void)cache->size();
+	std::thread t([state, done, touch = g_touch] {
+		touch();
 		std::lock_guard<std::mutex> l(state->first);
 		*done = true;
 		state->second.notify_one();
@@ -204,42 +210,131 @@ static void probe_lock() {
 		g_stuck.push_back(std::move(t));
 	}
 }
-// A move-only value; dropping a live one (destroying it, or assigning over it) probes the lock.
-struct Probe {
+static void dropped(bool live) {
+	if (!live) return;
+	if (g_touch) probe_lock();
+	if (g_reenter && !g_reentering) {
+		g_reentering = true;
+		g_reenter();
+		g_reentering = false;
+	}
+}
+// A value whose moves cannot throw: the table moves it, and its moved-from objects are not live.
+struct MoveProbe {
 	bool live = true;
-	Probe() = default;
-	Probe(Probe&& o) noexcept : live(o.live) { o.live = false; }
-	Probe& operator=(Probe&& o) noexcept {
-		if (live && g_probe_cache) probe_lock();
+	MoveProbe() = default;
+	MoveProbe(MoveProbe&& o) noexcept : live(o.live) { o.live = false; }
+	MoveProbe& operator=(MoveProbe&& o) noexcept {
+		dropped(live);
 		live = o.live;
 		o.live = false;
 		return *this;
 	}
-	~Probe() {
-		if (live && g_probe_cache) probe_lock();
+	~MoveProbe() { dropped(live); }
+};
+// A copyable value whose moves can throw: the table's rehash copies it, leaving live originals.
+struct CopyProbe {
+	bool live = true;
+	CopyProbe() = default;
+	CopyProbe(const CopyProbe& o) : live(o.live) { tick(); }
+	CopyProbe(CopyProbe&& o) noexcept(false) : live(o.live) { tick(); o.live = false; }
+	CopyProbe& operator=(const CopyProbe& o) { tick(); dropped(live); live = o.live; return *this; }
+	CopyProbe& operator=(CopyProbe&& o) noexcept(false) {
+		tick();
+		dropped(live);
+		live = o.live;
+		o.live = false;
+		return *this;
 	}
+	~CopyProbe() { dropped(live); }
+	static void tick() { if (g_probe_throw >= 0 && g_probe_throw-- == 0) throw 7; }
 };
 
-static void dropped_values_destroyed_after_release() {
-	auto run = [](const char* what, int expect_probed, auto&& drop) {
-		ProbeCache cache;
-		for (int k = 0; k < 8; ++k) cache.try_insert(k, Probe{}, cache.generation());
-		g_probe_cache = &cache;
+// Each case runs on a cache of 8 keys (colliding ones share one probe run, so an erase shifts; an
+// ordered Key uses the std::map) and checks
+// `expect` live values were dropped, none under the lock; then again with destructors that call
+// size(), generation() and erase() on the same cache from their own thread, which must not deadlock.
+template <typename K, typename V>
+static void drops_after_release(const char* type) {
+	using C = generation_cache::Cache<K, V>;
+	constexpr bool hashed = std::is_same_v<K, Collide>;
+	struct Case {
+		const char* what;
+		int expect;
+		std::function<void(C&)> drop;
+	};
+	const bool copies = hashed && !std::is_nothrow_move_constructible_v<V>;
+	const std::vector<Case> cases = {
+		{"erase", 1, [](C& c) { c.erase(K{2}); }},
+		{"clear", 8, [](C& c) { c.clear(); }},
+		{"overwrite", 1, [](C& c) { c.try_insert(K{2}, V{}, c.generation()); }},
+		{"refused insert", 1, [](C& c) { const auto g = c.generation(); c.erase(K{100}); c.try_insert(K{100}, V{}, g); }},
+		// The 9th entry grows 16 slots to 32: a copied table's 8 originals are live.
+		{"grow", copies ? 8 : 0, [](C& c) { c.try_insert(K{8}, V{}, c.generation()); }},
+	};
+	auto fill = [](C& c) {
+		for (int k = 0; k < 8; ++k) c.try_insert(K{k}, V{}, c.generation());
+	};
+	auto check = [&](const char* what, int expect, auto&& drop) {
+		C cache;
+		fill(cache);
+		g_touch = [&cache] { (void)cache.size(); };
 		g_under_lock = 0;
 		g_probed = 0;
 		drop(cache);
-		g_probe_cache = nullptr;
+		g_touch = nullptr;
 		for (auto& t : g_stuck) t.join();
 		g_stuck.clear();
-		char msg[160];
-		std::snprintf(msg, sizeof msg, "%s: %d of %d values destroyed under the lock", what, g_under_lock, g_probed);
-		CHECK(g_probed == expect_probed && g_under_lock == 0, msg);
+		char msg[200];
+		std::snprintf(msg, sizeof msg, "%s %s: %d of %d values destroyed under the lock (want 0 of %d)", type, what, g_under_lock, g_probed, expect);
+		CHECK(g_probed == expect && g_under_lock == 0, msg);
 	};
-	run("erase", 1, [](ProbeCache& c) { c.erase(3); });
-	run("clear", 8, [](ProbeCache& c) { c.clear(); });
-	run("overwrite", 1, [](ProbeCache& c) { c.try_insert(2, Probe{}, c.generation()); });
-	run("refused insert", 1, [](ProbeCache& c) { const auto g = c.generation(); c.erase(100); c.try_insert(100, Probe{}, g); });
-	std::puts("erased, cleared and replaced values are destroyed after the lock is released OK");
+	// Fails the whole program if `drop` deadlocks: its thread holds the cache's lock forever.
+	auto reenter = [&](const char* what, auto&& drop) {
+		auto state = std::make_shared<std::pair<std::mutex, std::condition_variable>>();
+		auto done = std::make_shared<bool>(false);
+		std::thread t([&, state, done] {
+			C cache;
+			fill(cache);
+			g_reenter = [&cache] { (void)cache.size(); (void)cache.generation(); cache.erase(K{1000}); };
+			drop(cache);
+			g_reenter = nullptr;
+			std::lock_guard<std::mutex> l(state->first);
+			*done = true;
+			state->second.notify_one();
+		});
+		std::unique_lock<std::mutex> l(state->first);
+		if (!state->second.wait_for(l, std::chrono::seconds(10), [&] { return *done; })) {
+			std::printf("FAIL: %s %s: a destructor that re-enters the cache deadlocked\n", type, what);
+			std::fflush(stdout);
+			std::_Exit(1);
+		}
+		l.unlock();
+		t.join();
+	};
+	for (const Case& c : cases) check(c.what, c.expect, c.drop);
+	for (const Case& c : cases) reenter(c.what, c.drop);
+	if (copies) {
+		// The erased entry moves out (move 0), the first shift's move throws (move 1): the table
+		// goes to the erase's removed entries, all 8 values destroyed after the lock.
+		auto shift_throws = [](C& c) {
+			g_probe_throw = 1;
+			bool threw = false;
+			try { c.erase(K{2}); } catch (int) { threw = true; }
+			g_probe_throw = -1;
+			CHECK(threw && c.size() == 0, "an erase whose shift throws empties the cache");
+		};
+		check("erase, shift throws", 8, shift_throws);
+		reenter("erase, shift throws", shift_throws);
+	}
+	std::printf("%s: erased, cleared, replaced and grown-from values are destroyed after the lock is released OK\n", type);
+}
+
+static void dropped_values_destroyed_after_release() {
+	drops_after_release<Collide, MoveProbe>("nothrow-move Value");
+	drops_after_release<Collide, CopyProbe>("copyable Value whose move can throw");
+	drops_after_release<Ordered, MoveProbe>("ordered Key, nothrow-move Value");
+	drops_after_release<Ordered, CopyProbe>("ordered Key, copyable Value whose move can throw");
 }
 
 // Readers on several threads against erasing and clearing writers (the TSan run): once an erase

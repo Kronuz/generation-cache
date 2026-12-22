@@ -134,8 +134,8 @@ namespace detail {
 
 	// Open-addressing table (linear probing, power-of-two capacity, load <= 0.5). One slot holds
 	// the mixed hash (0 = empty), so a probe compares the 64-bit hash before touching the key.
-	// erase shifts the rest of its probe run back, so there are no tombstones. The operations that
-	// drop entries hand them to the caller, which destroys them after releasing its lock.
+	// erase shifts the rest of its probe run back, so there are no tombstones. Every operation
+	// hands what it stops holding to the caller's `removed`, destroyed after the caller's lock.
 	template <typename Key, typename Value>
 	class hash_entries {
 		struct Slot {
@@ -143,8 +143,11 @@ namespace detail {
 			std::optional<std::pair<Key, Value>> kv;
 		};
 	public:
-		using removed_entry = std::optional<std::pair<Key, Value>>;
-		using removed_all = std::vector<Slot>;
+		struct removed {
+			std::optional<std::pair<Key, Value>> entry;  // an erased entry
+			std::optional<Value> value;                  // an overwritten value
+			std::vector<Slot> slots;                     // a whole table: grown from, cleared, or thrown out
+		};
 		static constexpr std::size_t stripes = 64;
 	private:
 		std::vector<Slot> slots_;
@@ -172,8 +175,8 @@ namespace detail {
 		// Strong guarantee: the new table is built completely (in a local
 		// vector, with the new shift) before it replaces the old one, and the
 		// entries are moved only when that cannot throw, otherwise copied, so
-		// a throw leaves the old table untouched.
-		void grow() {
+		// a throw leaves the old table untouched. The old table goes to `old`.
+		void grow(std::vector<Slot>& old) {
 			const unsigned bits = bits_ ? bits_ + 1 : initial_bits;
 			const unsigned shift = 64 - bits;
 			std::vector<Slot> next(std::size_t(1) << bits);
@@ -186,6 +189,7 @@ namespace detail {
 				next[i].h = s.h;
 			}
 			slots_.swap(next);
+			old.swap(next);
 			bits_ = bits;
 			shift_ = shift;
 		}
@@ -206,42 +210,44 @@ namespace detail {
 				if (s.h == h && s.kv->first == key) return &s.kv->second;
 			}
 		}
-		// Inserts at the key's hash `h`, or overwrites a held key's value. An overwrite swaps the old
-		// value into `value` when Value's moves cannot throw, so the caller destroys it after its lock.
-		void insert_or_assign(const Key& key, std::uint64_t h, Value& value) {
-			if ((size_ + 1) * 2 > slots_.size()) grow();
-			const std::size_t mask = slots_.size() - 1;
-			for (std::size_t i = home(h);; i = (i + 1) & mask) {
-				Slot& s = slots_[i];
-				if (!s.h) {
-					// Construct before publishing the slot: if the Key copy
-					// (or Value move) throws, the slot stays empty (h == 0)
-					// and size_ is untouched (strong guarantee).
-					s.kv.emplace(key, std::move(value));
-					s.h = h;
-					++size_;
-					return;
-				}
-				if (s.h == h && s.kv->first == key) {
-					// Overwrite: strong only if Value's move assignment cannot
-					// throw (a throwing one can leave the old value half-assigned).
-					if constexpr (std::is_nothrow_move_constructible_v<Value> && std::is_nothrow_move_assignable_v<Value>) {
-						using std::swap;
-						swap(s.kv->second, value);
-					} else {
-						s.kv->second = std::move(value);
+		// Inserts at the key's hash `h`, or overwrites a held key's value. A new key is strong: the
+		// table grows first (its old table goes to `out`) and the entry is built before its slot is
+		// published. An overwrite moves the old value to `out` and the new one in; if a Value move
+		// throws, the whole table goes to `out`, so no slot keeps a half-moved value.
+		void insert_or_assign(const Key& key, std::uint64_t h, Value& value, removed& out) {
+			std::size_t i = 0;
+			if (!slots_.empty()) {
+				const std::size_t mask = slots_.size() - 1;
+				for (i = home(h); slots_[i].h; i = (i + 1) & mask) {
+					Slot& s = slots_[i];
+					if (s.h == h && s.kv->first == key) {
+						try {
+							out.value.emplace(std::move(s.kv->second));
+							s.kv->second = std::move(value);
+						} catch (...) {
+							clear(out);
+							throw;
+						}
+						return;
 					}
-					return;
 				}
 			}
+			if ((size_ + 1) * 2 > slots_.size()) {
+				grow(out.slots);
+				const std::size_t mask = slots_.size() - 1;
+				for (i = home(h); slots_[i].h; i = (i + 1) & mask) {}
+			}
+			Slot& s = slots_[i];
+			s.kv.emplace(key, std::move(value));
+			s.h = h;
+			++size_;
 		}
 
 		// Moves the key's entry into `out` and shifts the rest of its probe run back over the gap:
-		// an entry moves into the gap unless its home lies cyclically in (gap, its slot]. Strong if
-		// taking the entry out throws (nothing changed). If shifting an entry throws, the entries
-		// from it to the run's end are dropped, which keeps every remaining probe path whole, and
-		// the exception propagates.
-		bool erase(const Key& key, std::uint64_t h, removed_entry& out) {
+		// an entry moves into the gap unless its home lies cyclically in (gap, its slot]. Entries
+		// move, never copy, so no live original is left to destroy under the caller's lock. If a
+		// Key or Value move throws, the whole table goes to `out` and the exception propagates.
+		bool erase(const Key& key, std::uint64_t h, removed& out) {
 			if (!size_) return false;
 			const std::size_t mask = slots_.size() - 1;
 			std::size_t gap = home(h);
@@ -250,27 +256,27 @@ namespace detail {
 				if (!s.h) return false;
 				if (s.h == h && s.kv->first == key) break;
 			}
-			relocate(out, *slots_[gap].kv);
-			drop(slots_[gap]);
-			for (std::size_t j = (gap + 1) & mask; slots_[j].h; j = (j + 1) & mask) {
-				if (((j - home(slots_[j].h)) & mask) < ((j - gap) & mask)) continue;  // home in (gap, j]
-				try {
-					relocate(slots_[gap].kv, *slots_[j].kv);
-				} catch (...) {
-					for (std::size_t k = j; slots_[k].h; k = (k + 1) & mask) drop(slots_[k]);
-					throw;
+			try {
+				out.entry.emplace(std::move(*slots_[gap].kv));
+				drop(slots_[gap]);
+				for (std::size_t j = (gap + 1) & mask; slots_[j].h; j = (j + 1) & mask) {
+					if (((j - home(slots_[j].h)) & mask) < ((j - gap) & mask)) continue;  // home in (gap, j]
+					slots_[gap].kv.emplace(std::move(*slots_[j].kv));
+					slots_[gap].h = slots_[j].h;
+					slots_[j].kv.reset();
+					slots_[j].h = 0;
+					gap = j;
 				}
-				slots_[gap].h = slots_[j].h;
-				slots_[j].kv.reset();
-				slots_[j].h = 0;
-				gap = j;
+			} catch (...) {
+				clear(out);
+				throw;
 			}
 			return true;
 		}
 
-		// Hands every entry to `out` and returns to the empty state, allocating nothing.
-		void clear(removed_all& out) noexcept {
-			out.swap(slots_);
+		// Hands the whole table to `out` and returns to the empty state, allocating nothing.
+		void clear(removed& out) noexcept {
+			out.slots.swap(slots_);
 			size_ = 0;
 			shift_ = 64;
 			bits_ = 0;
@@ -284,8 +290,11 @@ namespace detail {
 	class ordered_entries {
 		std::map<Key, Value> m_;
 	public:
-		using removed_entry = typename std::map<Key, Value>::node_type;
-		using removed_all = std::map<Key, Value>;
+		struct removed {
+			typename std::map<Key, Value>::node_type entry;  // an erased entry
+			std::optional<Value> value;                      // an overwritten value
+			std::map<Key, Value> all;                        // every entry: cleared, or thrown out
+		};
 		static constexpr std::size_t stripes = 1;
 		std::uint64_t hash(const Key&) const noexcept { return 0; }
 		static std::size_t stripe(std::uint64_t) noexcept { return 0; }
@@ -296,22 +305,23 @@ namespace detail {
 		}
 		// try_emplace builds a node from the value only for a new key, so a throw leaves the map
 		// unchanged; m_[key] = ... would first insert a default-constructed Value and keep it if
-		// the assignment threw. An overwrite swaps the old value out as hash_entries does.
-		void insert_or_assign(const Key& key, std::uint64_t, Value& value) {
+		// the assignment threw. An overwrite moves the old value out as hash_entries does.
+		void insert_or_assign(const Key& key, std::uint64_t, Value& value, removed& out) {
 			auto [it, inserted] = m_.try_emplace(key, std::move(value));
 			if (inserted) return;
-			if constexpr (std::is_nothrow_move_constructible_v<Value> && std::is_nothrow_move_assignable_v<Value>) {
-				using std::swap;
-				swap(it->second, value);
-			} else {
+			try {
+				out.value.emplace(std::move(it->second));
 				it->second = std::move(value);
+			} catch (...) {
+				clear(out);
+				throw;
 			}
 		}
-		bool erase(const Key& key, std::uint64_t, removed_entry& out) {
-			out = m_.extract(key);
-			return !out.empty();
+		bool erase(const Key& key, std::uint64_t, removed& out) {
+			out.entry = m_.extract(key);
+			return !out.entry.empty();
 		}
-		void clear(removed_all& out) noexcept { out.swap(m_); }
+		void clear(removed& out) noexcept { out.all.swap(m_); }
 		std::size_t size() const { return m_.size(); }
 	};
 
@@ -379,13 +389,14 @@ public:
 	// of a key in the same stripe. Returns true if committed, false if
 	// silently discarded as stale. Safe to call with a stale generation:
 	// never throws, never corrupts an already-current entry with an outdated
-	// one. A value it overwrites, and a refused `value`, are destroyed after
-	// the lock is released (the old value swaps into the parameter).
+	// one. A value it overwrites, the table it grows from, and a refused
+	// `value` are destroyed after the lock is released.
 	bool try_insert(const Key& key, Value value, Generation at_generation) {
 		const std::uint64_t h = entries_.hash(key);
+		typename entries_type::removed removed;  // outlives the lock
 		std::unique_lock<detail::rw_lock> lock(mutex_);
 		if (at_generation > clock_ || stamps_[entries_type::stripe(h)] > at_generation) return false;
-		entries_.insert_or_assign(key, h, value);
+		entries_.insert_or_assign(key, h, value, removed);
 		return true;
 	}
 
@@ -396,7 +407,7 @@ public:
 	// lock is released.
 	bool erase(const Key& key) {
 		const std::uint64_t h = entries_.hash(key);
-		typename entries_type::removed_entry removed;  // outlives the lock
+		typename entries_type::removed removed;  // outlives the lock
 		std::unique_lock<detail::rw_lock> lock(mutex_);
 		stamps_[entries_type::stripe(h)] = ++clock_;
 		return entries_.erase(key, h, removed);
@@ -408,7 +419,7 @@ public:
 	// resurrecting a value that's no longer valid against whatever changed.
 	// The entries are destroyed after the lock is released.
 	void clear() {
-		typename entries_type::removed_all removed;  // outlives the lock
+		typename entries_type::removed removed;  // outlives the lock
 		std::unique_lock<detail::rw_lock> lock(mutex_);
 		entries_.clear(removed);
 		stamps_.fill(++clock_);
