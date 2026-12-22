@@ -72,3 +72,30 @@ arguments it runs 64, 4096 and 100000, then the small-cache rows.
   1.5 to 32 times slower.
 - **Small cache.** `Cache` is the fastest on construction and on `get`: 1.6 times faster than `absl` +
   `std::mutex` on a hit on the M4 Pro, 1.6 times on the i9.
+
+## erase and the stripe generations: the read path before and after
+
+Job 261221-231452-fabe6e (strict, 2026-12-21) on the Intel Core i9-9980HK (macOS, x86-64), Apple
+clang 17, `-O3 -DNDEBUG`. `bench/ab.py` builds the head's `bench/bench.cc` against two headers,
+`main` at generation-cache:89a8195 (A) and the quest head at generation-cache:368da27 (B), and runs
+`generation_cache_bench cache` in five rounds of A, A' (A again, the A/A) and B in rotated order.
+The rule, fixed before the run: a cell's A/A band is the largest |A'/A - 1| over the rounds, B's
+delta the median over the rounds of B/A - 1, and B is within when |delta| <= band. ns per call,
+medians of the five rounds.
+
+| cell | A | A' | B | A/A band | B vs A | verdict |
+|---|---:|---:|---:|---:|---:|---|
+| 64 keys, 1 thread | 86.8 | 85.6 | 84.3 | 19.9% | -7.5% | within |
+| 64 keys, 4 threads | 70.6 | 68.1 | 69.6 | 8.3% | -5.1% | within |
+| 4096 keys, 1 thread | 121.8 | 128.0 | 127.4 | 15.4% | -3.2% | within |
+| 4096 keys, 4 threads | 71.0 | 72.9 | 71.4 | 10.7% | -2.0% | within |
+| 100000 keys, 1 thread | 429.4 | 446.9 | 422.5 | 12.7% | -4.8% | within |
+| 100000 keys, 4 threads | 119.8 | 121.8 | 115.0 | 8.0% | -4.8% | within |
+| 64 `int` keys: construct + destroy | 35.4 | 35.4 | 39.5 | 16.4% | +18.9% | slower |
+| 64 `int` keys: get hit | 12.61 | 12.49 | 12.59 | 13.6% | +0.1% | within |
+| 64 `int` keys: get miss | 12.55 | 12.47 | 12.57 | 18.3% | +0.0% | within |
+
+Every `get` cell, hit and miss, at 1 and 4 threads, is within the A/A band: the read path still
+loads one word for the generation and probes the same loop. Constructing and destroying a cache
+is 4.1 ns (19%) slower, outside the band: the 64 stamps are 512 bytes to zero. Rerun with
+`python3 -I bench/ab.py BASE_CHECKOUT [HEAD_CHECKOUT] --rounds 5` from the head checkout.
