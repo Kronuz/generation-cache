@@ -105,12 +105,14 @@ flight.
 ## Dropping values after the lock
 
 A value the cache stops holding may be expensive to destroy: the last reference to a large
-record, or a destructor that takes the cache's own lock. So no value is destroyed under the
-lock: `erase` moves the removed entry into a local declared before the lock, `clear()` swaps the
-whole table into one, and an overwriting `try_insert` swaps the old value into its parameter
-(when `Value`'s moves cannot throw; otherwise it assigns over the old value under the lock). The
-locals and the parameter are destroyed after the lock is released, so the exclusive hold covers
-only pointer moves.
+record, or a destructor that takes the cache's own lock. So no live value is destroyed under the
+lock. `try_insert`, `erase` and `clear()` each declare a `removed` (the table's type of what it
+drops) before the lock and hand it what they stop holding: `erase` the removed entry, an
+overwrite the old value, `grow()` the old table (copies of the entries when `Key` or `Value`
+can throw on a move), and `clear()` or a throwing move the whole table. Inside the table entries
+move, never copy, so what is destroyed under the lock is moved-from. `removed` and a refused
+`value` are destroyed after the lock is released, so the exclusive hold covers only moves. A
+`Value` with no move constructor is the exception: its move is a copy.
 
 ## One lock, shared for reads
 
@@ -143,10 +145,10 @@ the first insert allocating 4 slots and each growth doubling,
 the mixed 64-bit hash kept in each slot so most probes never touch the key, and
 an erase that shifts the rest of its probe run back over the gap (an entry moves
 unless its home lies cyclically between the gap and its slot), so there are no
-tombstones and `find` is the same loop with or without erases. If shifting an
-entry throws (a copy, for a type whose move can throw), the entries from it to the
-end of the run are dropped, which leaves every remaining probe path whole, and
-the exception propagates. Any
+tombstones and `find` is the same loop with or without erases. Entries shift
+by move; if a move throws (a type whose move can), the whole table goes to the
+caller's `removed`, so no entry is left half-moved, and the exception
+propagates. An overwrite does the same on a throw. Any
 other `Key` uses `detail::ordered_entries`, a thin `std::map` adapter. The
 table mixes a seed into `std::hash` before probing: one value drawn per process
 on first use (`detail::process_seed`: `std::random_device`, the clock, the
@@ -156,16 +158,17 @@ address. The seed moves the table index of keys with different `std::hash`
 values. It cannot separate keys whose `std::hash` values are equal, so it
 does not defend against a hash function whose collisions can be computed.
 `insert_or_assign`
-constructs the entry before it publishes the slot's hash and bumps the size, so
-a throwing `Key` copy leaves the table unchanged. `grow()` builds the next table
+looks for the key first, so an overwrite never grows the table, and constructs a
+new entry before it publishes the slot's hash and bumps the size, so a throwing
+`Key` copy leaves the table unchanged. `grow()` builds the next table
 in a local vector (new shift included) and swaps it in only after every entry is
 placed, so a throw while allocating or moving leaves the old table untouched. It
 moves entries when `Key` and `Value` are both nothrow-move-constructible and
 copies them otherwise (the decision is per pair, never per member, so a failed
 copy never follows a moved-from key); a move-only type whose move can throw has
 no safe choice and gets the basic guarantee, as `std::vector` does.
-`ordered_entries` uses `std::map::insert_or_assign`, which builds a new node
-from the value before linking it.
+`ordered_entries` uses `std::map::try_emplace`, which builds a new node from
+the value before linking it, and only for a new key.
 
 ## Why no built-in size bound
 

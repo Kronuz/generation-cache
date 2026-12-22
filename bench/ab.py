@@ -50,7 +50,7 @@ def cells(output: str) -> dict[str, float]:
             found[f"{m[1]} keys, 1 thread"] = float(m[2])
             found[f"{m[1]} keys, 4 threads"] = float(m[3])
         elif m := SMALL.search(line):
-            found["64 int keys: construct+destroy"] = float(m[1])
+            found["empty cache: construct+destroy"] = float(m[1])
             found["64 int keys: get hit"] = float(m[2])
             found["64 int keys: get miss"] = float(m[3])
     if len(found) != 9:

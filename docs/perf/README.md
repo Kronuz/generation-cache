@@ -44,7 +44,7 @@ arguments it runs 64, 4096 and 100000, then the small-cache rows.
 | 4096 keys, 4 threads | 890 | 67.6 | 152 | 185 |
 | 100000 keys, 1 thread | 682 | 142 | 122 | 175 |
 | 100000 keys, 4 threads | 2297 | 72.9 | 578 | 284 |
-| 64 `int` keys: construct + destroy | 12.2 | 5.70 | 11.5 | 22.3 |
+| empty cache: construct + destroy | 12.2 | 5.70 | 11.5 | 22.3 |
 | 64 `int` keys: get hit | 7.82 | 3.53 | 5.65 | 9.93 |
 | 64 `int` keys: get miss | 8.47 | 3.52 | 5.11 | 9.91 |
 
@@ -58,7 +58,7 @@ arguments it runs 64, 4096 and 100000, then the small-cache rows.
 | 4096 keys, 4 threads | 2318 | 73.0 | 494 | 439 |
 | 100000 keys, 1 thread | 1049 | 434 | 396 | 447 |
 | 100000 keys, 4 threads | 2855 | 125 | 1857 | 599 |
-| 64 `int` keys: construct + destroy | 68.5 | 25.1 | 50.6 | 79.6 |
+| empty cache: construct + destroy | 68.5 | 25.1 | 50.6 | 79.6 |
 | 64 `int` keys: get hit | 21.1 | 10.9 | 17.4 | 37.5 |
 | 64 `int` keys: get miss | 21.7 | 10.4 | 16.8 | 37.9 |
 
@@ -91,7 +91,7 @@ medians of the five rounds.
 | 4096 keys, 4 threads | 71.0 | 72.9 | 71.4 | 10.7% | -2.0% | within |
 | 100000 keys, 1 thread | 429.4 | 446.9 | 422.5 | 12.7% | -4.8% | within |
 | 100000 keys, 4 threads | 119.8 | 121.8 | 115.0 | 8.0% | -4.8% | within |
-| 64 `int` keys: construct + destroy | 35.4 | 35.4 | 39.5 | 16.4% | +18.9% | slower |
+| empty cache: construct + destroy | 35.4 | 35.4 | 39.5 | 16.4% | +18.9% | slower |
 | 64 `int` keys: get hit | 12.61 | 12.49 | 12.59 | 13.6% | +0.1% | within |
 | 64 `int` keys: get miss | 12.55 | 12.47 | 12.57 | 18.3% | +0.0% | within |
 

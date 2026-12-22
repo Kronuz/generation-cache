@@ -25,13 +25,15 @@ time.
 - **Forget one key.** `erase(key)` removes the key and refuses the fills in
   flight of its stripe only, one of 64 by the key's seeded hash, so fills of the
   other stripes still land.
-- **Values freed outside the lock.** Erased, cleared and overwritten values are
-  destroyed after the lock is released, so a slow destructor stalls no reader.
+- **Values freed outside the lock.** Erased, cleared, overwritten and rehashed
+  values are destroyed after the lock is released, whether or not their move can
+  throw, so a slow destructor stalls no reader and may call back into the cache.
 - **Parallel readers.** One reader-writer lock: a reader enters with one atomic
   add, and a waiting writer holds new readers back, so neither side starves.
 - **Strong exception guarantee.** If a `Key` copy, a `Value` move or copy, an
-  allocation, or a rehash throws, `try_insert` leaves the cache unchanged
-  (basic guarantee for move-only types whose move can throw).
+  allocation, or a rehash throws, `try_insert` of a new key leaves the cache
+  unchanged (basic guarantee for move-only types whose move can throw); a move
+  that throws in an overwrite or an `erase` empties the cache.
 - **A small open-addressing table.** Hashable keys live in a seeded
   linear-probing table that allocates 4 slots on the first insert; keys with
   only `operator<` use `std::map`.
@@ -156,8 +158,8 @@ The tests cover hits and misses, `clear()`, `erase` and its stripe, stale
 inserts, values destroyed after the lock, threaded `try_insert`/`erase`/`clear`
 races (run under TSan and ASan in CI), the reader-writer lock, differential
 checks against a reference cache and a model of the stripes, and injected throws
-at every point of insert and erase sequences, including rehashes and the erase's
-shift. Add
+at every point of insert, overwrite and erase sequences, including rehashes and
+the erase's shift. Add
 `-DGENERATION_CACHE_BUILD_BENCH=ON` to build `generation_cache_bench`.
 
 ## 🤝 Contributing

@@ -10,14 +10,17 @@ easy to fall into.
 ```
 generation_cache.hh   The whole library: templated Cache<Key, Value>.
 test/test.cc          Runnable smoke test: hit/miss, clear(), stale-insert
-                       rejection, and a threaded try_insert/clear race (run
+                       rejection, erase and its stripe, where dropped values
+                       are destroyed (with destructors that re-enter the
+                       cache), and threaded try_insert/erase/clear races (run
                        under TSan/ASan in CI).
-test/differential.cc   Differential test against a frozen reference cache;
-                       CTest test `generation_cache_differential`.
+test/differential.cc   Differential test against a frozen reference cache and
+                       a model of erase and the stripes (EraseModel); CTest
+                       test `generation_cache_differential`.
 test/exception_safety.cc  Injects throwing Key/Value copies and moves and
-                       bad_alloc across several rehashes; checks a std::map
-                       model after every failure; CTest test
-                       `generation_cache_exception_safety`.
+                       bad_alloc across several rehashes, erases and
+                       overwrites; checks a std::map model after every
+                       failure; CTest test `generation_cache_exception_safety`.
 test/lock.cc           The reader-writer lock: readers share, a writer is
                        exclusive, a waiting writer holds new readers back,
                        nobody starves; CTest test `generation_cache_lock`, the
@@ -44,7 +47,11 @@ LICENSE                MIT, Copyright (c) 2026 Germán Méndez Bravo.
 README.md              What it is, install, usage, API, performance, what it isn't.
 CHANGELOG.md           Dated changes.
 ARCHITECTURE.md        Internal design: the race clear() defends against,
-                       the reader-writer lock, the container, why no built-in size bound.
+                       the stripes, dropping values after the lock, the
+                       reader-writer lock, the container, why no built-in size bound.
+docs/API.md            The API's contract: generations and stripes, thread and
+                       exception safety.
+docs/perf/README.md    Benchmark results and the erase A/B.
 ```
 
 Header-only. There is no `.cc` to compile; `generation_cache.hh` is both the
@@ -95,9 +102,9 @@ benchmark alone uses abseil, found with `find_package` and optional.
 - Tabs for indentation, double quotes in code, no em dashes in prose.
 - MIT-licensed; keep the copyright header (Copyright (c) 2026 Germán Méndez
   Bravo) on source files.
-- One `detail::rw_lock` guards the table and the generation counter
+- One `detail::rw_lock` guards the table, the clock and the stripe stamps
   together (see ARCHITECTURE.md's "One lock, shared for reads"). Readers take
-  it shared; `try_insert` and `clear` take it exclusively. Don't split it into
+  it shared; `try_insert`, `erase` and `clear` take it exclusively. Don't split it into
   per-bucket locks: the generation check's race-freedom depends on one lock.
   `test/lock.cc` is the lock's own test; run it under ThreadSanitizer after any
   change to `rw_lock`, and keep a reader's re-add under the mutex (its
@@ -108,24 +115,38 @@ benchmark alone uses abseil, found with `find_package` and optional.
 
 ## Load-bearing invariants
 
-- **`try_insert` must re-check the generation under the SAME mutex that
-  `clear()` bumps it under.** This is the entire reason the class exists;
-  breaking this reintroduces the exact race described in ARCHITECTURE.md
-  (a stale compute resurrecting after a `clear()`).
-- **`get_with_generation` must read the value and the generation under one
-  lock acquisition, not two.** Taking the lock twice (once for the map,
-  once for the counter) reopens a window for `clear()` to land in between,
-  making the returned `(value, generation)` pair internally inconsistent.
-- **`clear()` must both erase the map AND bump the generation, atomically
-  with respect to any `try_insert`.** Doing one without the other (e.g. a
-  "fast clear" that only bumps the generation and lazily drops entries)
-  would need every read path to also re-check staleness per-entry, which
-  this design deliberately avoids by making `clear()` a hard cutover.
+- **`try_insert` must check `stamp[stripe(key)] <= g <= clock` under the
+  SAME lock that `erase` and `clear()` advance the clock and stamp under.**
+  This is the entire reason the class exists; breaking this reintroduces the
+  exact race described in ARCHITECTURE.md (a stale compute resurrecting after
+  an invalidation). `erase` stamps its key's stripe whether or not the key is
+  held; `clear()` stamps every stripe.
+- **`get_with_generation` must read the value and the clock under one
+  lock acquisition, not two.** Taking the lock twice (once for the table,
+  once for the clock) reopens a window for an invalidation to land in
+  between, making the returned `(value, generation)` pair internally
+  inconsistent.
+- **`erase` and `clear()` must both remove AND stamp, atomically with respect
+  to any `try_insert`.** Doing one without the other (e.g. a "fast clear" that
+  only bumps the clock and lazily drops entries) would need every read path to
+  also re-check staleness per entry, which this design deliberately avoids by
+  making each invalidation a hard cutover.
+- **A stripe is a function of the stored hash alone** (bits 1-6, which the
+  table index never uses), so a grow, shift or clear cannot move a key between
+  stripes.
+- **No live value is destroyed under the lock.** Every mutation hands what it
+  stops holding (an erased entry, an overwritten value, the table `grow()`
+  leaves, the whole table on `clear()` or a throwing move) to the caller's
+  `removed`, declared before the lock; inside the table entries move, never
+  copy. `test/test.cc` (`drops_after_release`) checks every site, with
+  destructors that re-enter the cache.
 - **`grow()` builds the whole new table before it touches the old one.**
   Never mutate `slots_`, `shift_` or `bits_` before every entry is placed,
   and never move entries unless both `Key` and `Value` are nothrow-move
   (copy otherwise). A throw mid-rehash must leave the cache as it was;
-  `test/exception_safety.cc` fails if it does not.
+  `test/exception_safety.cc` fails if it does not. `erase`'s shift and an
+  overwrite move instead, and a throwing move empties the table into
+  `removed`: no slot may keep a half-moved entry.
 - **Don't add an eviction policy (LRU/TTL/LFU/size cap) to this class.**
   That's a different, already-solved problem --
   [`lru-cache`](https://github.com/Kronuz/lru-cache) -- with a

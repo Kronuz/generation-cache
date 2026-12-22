@@ -104,34 +104,35 @@ takes it exclusively too. A `Value` copy constructor, `std::hash` and
 `operator==` run under the lock and must not call back into the same cache.
 
 A value the cache stops holding is destroyed after the lock is released: the
-entry an `erase` removes (for a `Key` or `Value` whose move can throw, a copy of
-it, the original being destroyed under the lock), every entry a `clear()` removes, and the old value a
-`try_insert` overwrites (when `Value`'s move construction and move assignment
-cannot throw; otherwise the old value is assigned over under the lock). So a
-`Value` whose destructor is slow, or takes the cache's own lock (a
-`std::shared_ptr` whose last reference frees a large record), stalls neither
-readers nor writers. A refused `try_insert` destroys its `value` after the lock
-too.
+entry an `erase` removes, every entry a `clear()` removes, the old value a
+`try_insert` overwrites, and the old table a growing `try_insert` replaces
+(copies of the entries, for a `Key` or `Value` whose move can throw). Inside the
+table entries are moved, never copied, so what is destroyed under the lock is
+moved-from. So a `Value` whose destructor is slow, or takes the cache's own lock
+(a `std::shared_ptr` whose last reference frees a large record), stalls neither
+readers nor writers, whether or not its move can throw. A refused `try_insert`
+destroys its `value` after the lock too. The one exception is a `Value` with no
+move constructor: its "move" is a copy, and the original is destroyed under the
+lock.
 
 ## Exception safety
 
-`try_insert` has the strong exception guarantee: if anything throws (a `Key`
-copy, a `Value` move or copy, an allocation, the table's rehash), the cache is
-unchanged and still usable. The rehash builds the new table completely before it
-replaces the old one, and moves entries only when `Key` and `Value` are
-nothrow-move-constructible, copying them otherwise. A move-only type whose move
-can throw gets the basic guarantee instead, as with `std::vector`, and
-overwriting an existing key assigns `Value`, which is strong only if its move
-assignment cannot throw. Constructing a `Cache` never throws.
+`try_insert` of a new key has the strong exception guarantee: if anything
+throws (a `Key` copy, a `Value` move or copy, an allocation, the table's rehash),
+the cache is unchanged and still usable. The rehash builds the new table
+completely before it replaces the old one, and moves entries only when `Key` and
+`Value` are nothrow-move-constructible, copying them otherwise. A move-only type
+whose move can throw gets the basic guarantee instead, as with `std::vector`.
+Constructing a `Cache` never throws.
 
-`erase` closes the gap it leaves by moving the entries after it in its probe
-run back (no tombstones). With nothrow-move `Key` and `Value` it cannot fail
-once the removed entry is out. Otherwise it copies (or, for a move-only type,
-moves) each shifted entry; if one throws, the key is gone and so may be the
-entries after it in its run (a dropped entry is a miss, never a wrong value),
-and the exception propagates. The stripe is invalidated before anything is
-removed, so an `erase` that throws still refuses its stripe's fills in flight.
-`clear()` does not throw.
+An overwrite moves the old value out and the new one in, and an `erase` moves
+its entry out and the entries after it in its probe run back over the gap (no
+tombstones). With nothrow-move `Key` and `Value` neither can throw. Otherwise, if
+a move throws, the cache drops every entry (destroyed after the lock, as
+always), so no entry is left half-moved, and the exception propagates: a dropped
+entry is a miss, never a wrong value. The stripe is invalidated before anything
+is removed, so an `erase` that throws still refuses its stripe's fills in
+flight. `clear()` does not throw.
 
 ## Storage and hashing
 

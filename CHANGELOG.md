@@ -25,10 +25,18 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   `stamp[stripe(key)] <= g <= clock`. `generation()` and `get_with_generation` still return one
   number good for any key, and with no `erase` the results are those of before. A `g` the cache
   never returned (above the clock) is refused; before, any `g` other than the current one was.
-- Values the cache stops holding are destroyed after the lock is released: the entry an `erase`
-  removes, every entry a `clear()` removes, and the old value a `try_insert` overwrites (when
-  `Value`'s moves cannot throw).
+- Values the cache stops holding are destroyed after the lock is released, whether or not their
+  move can throw: the entry an `erase` removes, every entry a `clear()` removes, the old value a
+  `try_insert` overwrites, and the table a growing `try_insert` replaces. A destructor may call
+  back into the cache. Before, an overwrite of a `Value` whose moves can throw assigned over the
+  old value under the lock.
+- An overwrite moves the old value out and the new one in, and never grows the table. If a
+  `Value` move throws there, the cache drops every entry (before, it kept the half-assigned value);
+  an `erase` whose move throws does the same. `try_insert` of a new key keeps the strong guarantee.
 - A `Cache` holds 512 bytes of stamps (64 stripes of 8 bytes).
+- `test/test.cc` checks where every dropped value is destroyed for a nothrow-move `Value` and a
+  copyable one whose move can throw, hashed and ordered, with destructors that call back into the
+  cache; `test/exception_safety.cc` injects throws into overwrites.
 - `test/test.cc` runs its asserts in release builds too (`#undef NDEBUG`); the build-test check
   builds RelWithDebInfo, where they were compiled out.
 

@@ -1,7 +1,7 @@
 // Benchmark: generation_cache::Cache against a hand-written std::map behind a std::mutex
 // and, when abseil is found (HAVE_ABSL), against absl::flat_hash_map behind a mutex / shared_mutex.
 // get() hit with string keys, 1 thread and 4 threads, at three sizes; then the costs of
-// a small cache: construct + destroy, and get hit and miss with 64 int keys. ns per op, best of 5.
+// a small cache: construct + destroy of an empty one, and get hit and miss with 64 int keys. ns per op, best of 5.
 // Before timing, every comparator is checked to return the same value as Cache for every key it
 // looks up (hits and misses); a mismatch aborts.
 #include <algorithm>
@@ -146,7 +146,8 @@ static void row(const char* name, size_t n, const std::vector<std::string>& keys
 	std::printf("  n=%-7zu %-26s 1 thread %7.1f ns   4 threads %7.1f ns/op\n", n, name, t1, t4);
 }
 
-// A small cache: what building one costs, and a get that is over almost as soon as it starts.
+// A small cache: what building and destroying an empty one costs, and a get on 64 keys that is
+// over almost as soon as it starts.
 template <class C>
 static void small_row(const char* name) {
 	C c;
